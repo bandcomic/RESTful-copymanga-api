@@ -56,7 +56,7 @@ python cloud-functions/index.py        # http://localhost:8000
 | `GET /photo/<path_word>/chapter/<chapter>` | 章节图片列表，`chapter` 从 1 开始 |
 | `GET /photo/<path_word>/chapter/<chapter>/<page>.jpg` | 单页图片，`page` 从 1 开始 |
 
-图片参数（封面 / 单页通用）：`width`（目标宽度，仅缩小）、`quality`（1-100，默认 50）、`ifPNG=1`（返回 PNG）、`ifLVGL=1`（返回 LVGL 预解码二进制，仅正文，优先级高于 ifPNG）。
+图片参数（封面 / 单页通用）：`width`（目标宽度，仅缩小）、`quality`（1-100，默认 50）、`ifPNG=1`（返回 PNG）、`ifLVGL=1`（返回 LVGL 预解码二进制，仅正文，优先级高于 ifPNG）、`lvgl=8/9`（LVGL 头版本，默认 8）。
 
 错误返回：`{ "code": 404, "message": "Comic not found" }`
 

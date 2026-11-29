@@ -18,7 +18,7 @@ from threading import Lock
 from urllib.parse import urlparse
 
 from runtime import http as requests
-from runtime import create_app, public_url, memoize, serve, cache, scope, ApiError as ServiceError
+from runtime import create_app, public_url, memoize, serve, cache, scope, ApiError as ServiceError, _legacy_lvgl_major
 from flask import Flask, Response, jsonify, request
 from PIL import Image
 from werkzeug.exceptions import HTTPException
@@ -554,8 +554,8 @@ def normalize_rgb(image):
     return image
 
 
-def convert_to_lvgl8(image):
-    """转换为 LVGL indexed-8 二进制：4 字节头 + 256 项 BGRA 调色板 + 每像素 1 字节索引"""
+def convert_to_lvgl8(image, version=8):
+    """转换为 LVGL indexed-8 二进制：4/12 字节头 + 256 项 BGRA 调色板 + 每像素 1 字节索引"""
     image = normalize_rgb(image).quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     w, h = image.size
     if w > LVGL_MAX_DIM or h > LVGL_MAX_DIM:
@@ -563,7 +563,10 @@ def convert_to_lvgl8(image):
 
     raw_palette = image.getpalette()
     out = BytesIO()
-    out.write(struct.pack("<I", 10 | (w << 10) | (h << 21)))
+    if version == 9:
+        out.write(struct.pack("<BBHHHHH", 0x19, 10, 0, w, h, w, 0))
+    else:
+        out.write(struct.pack("<I", 10 | (w << 10) | (h << 21)))
     for i in range(256):
         idx = i * 3
         if raw_palette and idx + 2 < len(raw_palette):
@@ -575,21 +578,18 @@ def convert_to_lvgl8(image):
     return out.getvalue()
 
 
-def process_image(image, width, quality, if_png, if_lvgl):
-    """等比缩放（仅缩小）后输出 LVGL / PNG / JPEG，返回 (bytes, content_type)"""
-    if if_lvgl:
-        w = min(width, image.width)
-        h = round(image.height * w / image.width)
-        if h > LVGL_MAX_DIM:  # LVGL 头部宽高仅 11 bit，保证缩放后高度也不超限
-            h = LVGL_MAX_DIM
-            w = max(1, int(image.width * h / image.height))
-        image = normalize_rgb(image).resize((w, h), Image.Resampling.LANCZOS)
-        return convert_to_lvgl8(image), "application/octet-stream"
-
-    if image.width > width:
+def process_image(image, width, quality, if_png, if_lvgl, lvgl_major=8):
+    """等比缩放后输出 LVGL / PNG / JPEG，返回 (bytes, content_type)"""
+    cap = LVGL_MAX_DIM if if_lvgl else 2047
+    ratio = min(1, width / image.width, cap / image.height)
+    if ratio < 1:
         image = image.resize(
-            (width, round(image.height * width / image.width)), Image.Resampling.LANCZOS
+            (max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
+            Image.Resampling.LANCZOS,
         )
+
+    if if_lvgl:
+        return convert_to_lvgl8(image, lvgl_major), "application/octet-stream"
 
     out = BytesIO()
     if if_png:
@@ -607,19 +607,27 @@ def process_image(image, width, quality, if_png, if_lvgl):
 # ---------------------------------------------------------------------------
 
 
-def image_response(data, content_type):
+def image_response(data, content_type, private=False):
+    policy = "private, no-store" if private else "public, max-age=86400"
     return Response(
         data,
         mimetype=content_type,
-        headers={"Cache-Control": "public, max-age=86400", "Content-Type": content_type},
+        headers={"Cache-Control": policy, "CDN-Cache-Control": policy, "Content-Type": content_type},
     )
 
 
 def page_image_params(default_width):
-    """解析图片参数：width/quality/ifPNG/ifLVGL"""
+    """解析图片参数：width/quality/ifPNG/ifLVGL/lvgl"""
     width = clamp_int(request.args.get("width") or request.args.get("w"), default_width, 1, 2047, "width")
     quality = clamp_int(request.args.get("quality") or request.args.get("q"), 50, 1, 100, "quality")
-    return width, quality, is_truthy_arg("ifPNG"), is_truthy_arg("ifLVGL")
+    raw = request.args.get("lvgl")
+    if raw is None:
+        major, inferred = _legacy_lvgl_major(), True
+    elif raw in ("8", "9"):
+        major, inferred = int(raw), False
+    else:
+        raise ApiError(400, "lvgl 必须为 8 或 9")
+    return width, quality, is_truthy_arg("ifPNG"), is_truthy_arg("ifLVGL"), major, inferred
 
 
 def resolve_chapter(path_word, chapter_number, cookie):
@@ -652,6 +660,7 @@ def config():
                 "searchPath": "/search/<text>/<page>",
                 "type": "copymanga",
                 "idType": "slug",
+                "lvgl": True,
             }
         }
     )
@@ -673,7 +682,7 @@ def comic_info(path_word):
             "name": info["name"] or "未知标题",
             "page_count": 0,
             "views": info["popular"] if info["popular"] is not None else "0",
-            "cover": f"{get_api_url()}/comic/{path_word}/cover",
+            "cover": f"{get_api_url()}/image/cover/{path_word}/cover.jpg",
             "tags": tags,
             "total_chapters": len(chapters),
         }
@@ -690,7 +699,7 @@ def comic_cover(path_word):
     if not cover_url:
         raise ApiError(404, "No cover found")
 
-    width, quality, if_png, _ = page_image_params(200)
+    width, quality, if_png, _, _, _ = page_image_params(200)
     image = fetch_image(cover_url)
     data, content_type = process_image(image, width, quality, if_png=if_png, if_lvgl=False)
     return image_response(data, content_type)
@@ -705,11 +714,36 @@ def chapter_images(path_word, chapter_number):
     target, data = resolve_chapter(path_word, chapter_number, cookie)
 
     api_url = get_api_url()
+    token = hashlib.sha256("|".join(str(url) for url in data["images"]).encode()).hexdigest()[:16]
     images = [
-        {"url": f"{api_url}/photo/{path_word}/chapter/{chapter_number}/{page}.jpg"}
+        {"url": f"{api_url}/image/chapter/{path_word}/{target['uuid']}/{token}/{page}.jpg"}
         for page in range(1, len(data["images"]) + 1)
     ]
     return jsonify({"title": data["title"] or target["title"], "images": images})
+
+
+@app.get("/image/cover/<path_word>/<filename>")
+def stable_cover(path_word, filename):
+    return cached_cover(path_word)
+
+
+@app.get("/image/chapter/<path_word>/<chapter_uuid>/<content_hash>/<path:page>")
+def stable_page_versioned(path_word, chapter_uuid, content_hash, page):
+    cookie = request.headers.get("Cookie") or None
+    chapters = get_chapter_list(path_word, cookie)
+    target = next((chapter for chapter in chapters if chapter.get("uuid") == chapter_uuid), None)
+    if not target:
+        raise ApiError(404, "章节不存在")
+    data = get_chapter_data(path_word, chapter_uuid, cookie)
+    token = hashlib.sha256("|".join(str(url) for url in data["images"]).encode()).hexdigest()[:16]
+    if token != content_hash:
+        raise ApiError(404, "图片内容版本已变更，请重新获取章节列表")
+    match = re.match(r"^(\d+)", page or "")
+    if not match or not 1 <= int(match.group(1)) <= len(data["images"]):
+        raise ApiError(404, "Page not found")
+    number = int(match.group(1))
+    return serve(["stable-page", path_word, chapter_uuid, content_hash, number],
+                 lambda: fetch_image(data["images"][number - 1]))
 
 
 @app.get("/photo/<path_word>/chapter/<int:chapter_number>/<path:page>")
@@ -730,7 +764,7 @@ def chapter_page_image(path_word, chapter_number, page):
             raise ApiError(404, "Page not found")
         return chapter_data["images"][page_num - 1]
 
-    width, quality, if_png, if_lvgl = page_image_params(600)
+    width, quality, if_png, if_lvgl, lvgl_major, inferred = page_image_params(600)
     try:
         image = fetch_image(pick_image_url(data))
     except ApiError as e:
@@ -741,8 +775,8 @@ def chapter_page_image(path_word, chapter_number, page):
         _, data = resolve_chapter(path_word, chapter_number, cookie)
         image = fetch_image(pick_image_url(data))
 
-    img_data, content_type = process_image(image, width, quality, if_png=if_png, if_lvgl=if_lvgl)
-    return image_response(img_data, content_type)
+    img_data, content_type = process_image(image, width, quality, if_png=if_png, if_lvgl=if_lvgl, lvgl_major=lvgl_major)
+    return image_response(img_data, content_type, inferred and if_lvgl)
 
 
 @app.get("/search/<value>")
@@ -781,7 +815,7 @@ def search(value, page="1"):
             {
                 "comic_id": pw,
                 "title": name,
-                "cover_url": f"{api_url}/comic/{pw}/cover",
+                "cover_url": f"{api_url}/image/cover/{pw}/cover.jpg",
                 "pages": 0,
             }
         )
@@ -829,7 +863,8 @@ def stable_page(path_word,chapter_uuid,page):
 
 def stable_list(path_word,chapter_number):
     target,data=resolve_chapter(path_word,chapter_number,request.headers.get("Cookie"))
-    return jsonify(title=data["title"] or target["title"],images=[{"url":public_url()+f"/image/chapter/{path_word}/{target['uuid']}/{page}"} for page in range(1,len(data["images"])+1)])
+    token=hashlib.sha256("|".join(str(url) for url in data["images"]).encode()).hexdigest()[:16]
+    return jsonify(title=data["title"] or target["title"],images=[{"url":public_url()+f"/image/chapter/{path_word}/{target['uuid']}/{token}/{page}"} for page in range(1,len(data["images"])+1)])
 
 
 def cached_legacy(path_word,chapter_number,page):
